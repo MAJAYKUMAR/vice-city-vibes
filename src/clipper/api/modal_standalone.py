@@ -13,6 +13,13 @@ The finished clip is streamed straight back in the HTTP response —
 Modal functions are ephemeral, so nothing is stored on Modal.
 
 Endpoints (after deploy, Modal prints the URLs):
+    POST /cut-blur — URGENT IRL cutter (2026-12-11): JSON or multipart
+                   {source|file, start, end, title, highlight,
+                   subtitle_words, transcript}. Returns a 1080x1920
+                   blur-band Short: picture centred unreframed,
+                   persistent title in the top band, subtitles in the
+                   bottom band, watermark, measured loudness, safety +
+                   copyright QC in response headers.
     POST /cut    — body JSON {source, start, end, hook, title}
                    returns the mp4 bytes, headers X-Safety-Verdict,
                    X-Duration-S, X-Title. Safety BLOCK is still
@@ -48,7 +55,7 @@ APP_NAME = "vice-city-vibes-cutter"
 
 image = (
     modal.Image.debian_slim(python_version="3.12")
-    .apt_install("ffmpeg")
+    .apt_install("ffmpeg", "fonts-dejavu-core")
     .pip_install(
         "faster-whisper==1.0.3",  # 1.0.3 does NOT pass metadata_errors to av.open (added in 1.1.0); compatible with the older PyAV actually installed at runtime
         "yt-dlp>=2026.10.26",
@@ -404,7 +411,463 @@ def _resolve_crop(src, clip_start, clip_end, supplied_track):
     return centre, "centre", sw, sh
 
 
-@app.function(image=image, gpu="T4", timeout=1200, scaledown_window=300, max_containers=1)
+
+# ---------------------------------------------------------------------------
+# Blur-band urgent cutter (2026-12-11, Ajay): persistent top-band title +
+# bottom-band subtitles, matching the current CPU IRL packaging. Self-
+# contained (no sibling-module dependency) so deploy packaging can never
+# silently drop it. GPU only while a call runs: scaledown_window=60.
+# ---------------------------------------------------------------------------
+
+def _ass_escape(text):
+    return (str(text or "").replace("\\", " ").replace("{", "(")
+            .replace("}", ")").replace("\n", " ").strip())
+
+
+def _wrap_title(title, width=24):
+    import textwrap
+    clean = _ass_escape(title)
+    # Drop emoji/symbols DejaVu cannot render (tofu boxes on the clip).
+    clean = "".join(c for c in clean if ord(c) < 0x2500).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    lines = textwrap.wrap(clean, width=width) or [clean]
+    return lines[:4]
+
+
+def _title_ass_text(title, highlight=None):
+    """Title with key words coloured (yellow/red alternating). Highlight
+    words come from the caller; default: ALL-CAPS words and numbers."""
+    hl = {re.sub(r"[^a-z0-9]", "", str(h).lower())
+          for h in (highlight or []) if str(h).strip()}
+    out_lines, colour_i = [], 0
+    for line in _wrap_title(title):
+        parts = []
+        for word in line.split(" "):
+            key = re.sub(r"[^a-z0-9]", "", word.lower())
+            is_hl = key in hl or (not hl and (word.isupper() and len(word) > 2
+                                              or any(c.isdigit() for c in word)))
+            if is_hl and key:
+                colour = "&H0000FFFF&" if colour_i % 2 == 0 else "&H000000FF&"
+                colour_i += 1
+                parts.append("{\\c" + colour + "}" + word + "{\\c&H00FFFFFF&}")
+            else:
+                parts.append(word)
+        out_lines.append(" ".join(parts))
+    return "\\N".join(out_lines)
+
+
+def _group_subtitles(words, duration):
+    """Group clip-relative words into readable subtitle phrases."""
+    clean = []
+    for w in words or []:
+        text = _ass_escape(w.get("w", ""))
+        if not text:
+            continue
+        s = max(0.0, float(w.get("s", 0)))
+        e = min(float(duration), max(s + 0.15, float(w.get("e", s + 0.3))))
+        if s < duration:
+            clean.append({"w": text, "s": s, "e": e})
+    clean.sort(key=lambda x: x["s"])
+    phrases, cur = [], []
+    for w in clean:
+        if cur and (len(cur) >= 7 or w["s"] - cur[-1]["e"] > 0.7
+                    or w["e"] - cur[0]["s"] > 3.0
+                    or cur[-1]["w"].endswith((".", "!", "?"))):
+            phrases.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        phrases.append(cur)
+    return [(p[0]["s"], max(p[-1]["e"], p[0]["s"] + 0.6),
+             " ".join(x["w"] for x in p)) for p in phrases]
+
+
+def _build_blur_ass(words_rel, duration, title, highlight, path):
+    """ASS for the blur-band layout: persistent title in the top band
+    (y 0-656), subtitles in the bottom band (y 1264-1920), watermark
+    bottom-right. Picture band itself carries no text."""
+    import textwrap
+    lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080",
+             "PlayResY: 1920", "WrapStyle: 2", "", "[V4+ Styles]",
+             "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+             "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
+             "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+             "Alignment, MarginL, MarginR, MarginV, Encoding",
+             "Style: Title,DejaVu Sans,78,&H00FFFFFF,&H000000FF,&H00000000,"
+             "&H00000000,1,0,0,0,100,100,0,0,1,4,1,8,48,48,190,1",
+             "Style: Sub,DejaVu Sans,60,&H00FFFFFF,&H000000FF,&H00000000,"
+             "&H00000000,1,0,0,0,100,100,0,0,1,4,1,2,56,56,250,1",
+             "Style: Mark,DejaVu Sans,36,&H66FFFFFF,&H000000FF,&H66000000,"
+             "&H00000000,0,0,0,0,100,100,0,0,1,2,1,3,36,36,36,1",
+             "", "[Events]",
+             "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+             "MarginV, Effect, Text"]
+
+    def _ts(t):
+        t = max(0.0, float(t))
+        h, m = int(t // 3600), int((t % 3600) // 60)
+        return f"{h}:{m:02d}:{t % 60:05.2f}"
+
+    if title:
+        lines.append(
+            f"Dialogue: 0,{_ts(0)},{_ts(duration)},Title,,0,0,0,,"
+            f"{_title_ass_text(title, highlight)}")
+    for s, e, text in _group_subtitles(words_rel, duration):
+        wrapped = "\\N".join(textwrap.wrap(text, width=30)[:2])
+        lines.append(
+            f"Dialogue: 1,{_ts(s)},{_ts(e)},Sub,,0,0,0,,{wrapped}")
+    lines.append(
+        f"Dialogue: 2,{_ts(0)},{_ts(duration)},Mark,,0,0,0,,Vice City Vibes")
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _loudnorm_measure(path, start=None, end=None):
+    import json
+    import subprocess
+    cmd = ["ffmpeg", "-v", "info"]
+    if start is not None:
+        cmd += ["-ss", f"{start:.2f}", "-to", f"{end:.2f}"]
+    cmd += ["-i", str(path), "-af", "loudnorm=print_format=json",
+            "-f", "null", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    tail = r.stderr[r.stderr.rfind("{"):]
+    try:
+        return json.loads(tail[:tail.rfind("}") + 1])
+    except Exception:
+        return {}
+
+
+def _copyright_check(path, duration, word_count):
+    """Copyright-risk heuristic (Nov 25 pipeline upgrade, inline port):
+    muted/near-silent audio BLOCKs/REVIEWs; never fingerprinting."""
+    import subprocess
+    verdict = {"verdict": "CLEAR", "reasons": [], "mean_db": None,
+               "silent_fraction": None, "word_count": word_count}
+    try:
+        r = subprocess.run(
+            ["ffmpeg", "-v", "info", "-i", str(path), "-af",
+             "volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+        m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", r.stderr)
+        if m:
+            verdict["mean_db"] = float(m.group(1))
+        r = subprocess.run(
+            ["ffmpeg", "-v", "info", "-i", str(path), "-af",
+             "silencedetect=noise=-50dB:d=0.5", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+        silent = sum(float(x) for x in
+                     re.findall(r"silence_duration:\s*([\d.]+)", r.stderr))
+        verdict["silent_fraction"] = round(
+            min(1.0, silent / max(duration, 0.1)), 3)
+    except Exception as e:
+        verdict["verdict"] = "REVIEW"
+        verdict["reasons"].append(f"copyright check failed: {e}")
+        return verdict
+    mean = verdict["mean_db"]
+    if (mean is not None and mean <= -60) or \
+            (verdict["silent_fraction"] or 0) >= 0.80:
+        verdict["verdict"] = "BLOCK"
+        verdict["reasons"].append("muted/near-fully-silent audio "
+                                   "(copyright-mute pattern)")
+    elif mean is not None and mean <= -45 and word_count == 0:
+        verdict["verdict"] = "REVIEW"
+        verdict["reasons"].append("near-silent window, zero words")
+    return verdict
+
+
+def _probe_full(path):
+    import json
+    import subprocess
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries",
+         "stream=codec_type,codec_name,width,height,avg_frame_rate,pix_fmt",
+         "-show_entries", "format=duration,size", "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=60)
+    return json.loads(r.stdout)
+
+
+def _faststart_ok(path):
+    with open(path, "rb") as f:
+        head = f.read(1 << 20)
+    moov, mdat = head.find(b"moov"), head.find(b"mdat")
+    return moov != -1 and (mdat == -1 or moov < mdat)
+
+
+def _normalize_source(source):
+    source = str(source or "").strip()
+    m = re.search(r"v(\d{10})\b", source)
+    if m:
+        return f"https://www.twitch.tv/videos/{m.group(1)}"
+    if source and not source.startswith("http"):
+        m = re.fullmatch(r"v?(\d+)", source)
+        if m:
+            return f"https://www.twitch.tv/videos/{m.group(1)}"
+        if re.fullmatch(r"[A-Za-z0-9_-]{11}", source):
+            return f"https://www.youtube.com/watch?v={source}"
+    return source
+
+
+def _download_window(source, start, end, td):
+    """Download only the needed window. Returns (path, offset, rel_end)
+    with times relative to the downloaded file."""
+    import subprocess
+    src = td / "source.mp4"
+    section_start = max(0.0, start - 5)
+    offset, rel_end = start - section_start, end - section_start
+    fmt = ("bestvideo[height=1080][fps=60]+bestaudio/"
+           "bestvideo[height=1080]+bestaudio/"
+           "bestvideo[height<=720]+bestaudio/best")
+    base = ["yt-dlp", "--retries", "5", "--fragment-retries", "5",
+            "--socket-timeout", "30", "-f", fmt]
+    r = subprocess.run(
+        base + ["--download-sections", f"*{section_start:.1f}-{end + 1:.1f}",
+                "-o", str(src), source],
+        capture_output=True, text=True, timeout=600)
+    if r.returncode != 0 or not src.exists():
+        r = subprocess.run(base + ["-o", str(src), source],
+                           capture_output=True, text=True, timeout=900)
+        if r.returncode != 0 or not src.exists():
+            raise RuntimeError(f"download failed: {(r.stderr or '')[-500:]}")
+        offset, rel_end = start, end
+    _check_download(src, source)
+    return src, offset, rel_end
+
+
+def _transcribe_words(src, transcript_hint=""):
+    from faster_whisper import WhisperModel
+    model = WhisperModel("small", device="cuda", compute_type="float16")
+    kwargs = {"word_timestamps": True, "vad_filter": True}
+    if transcript_hint:
+        kwargs["initial_prompt"] = transcript_hint[:500]
+    segs, _ = model.transcribe(str(src), **kwargs)
+    return [{"w": w.word.strip(), "s": round(w.start, 2),
+             "e": round(w.end, 2)}
+            for s in segs for w in (s.words or []) if w.word.strip()]
+
+
+def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
+                   title="", highlight=None, subtitle_words=None,
+                   transcript=""):
+    """Urgent blur-band cut. subtitle_words timings are CLIP-relative
+    ({w,s,e}); without them, CUDA whisper derives them (transcript is
+    an optional hint). Returns (mp4_bytes, qc_dict)."""
+    import subprocess
+    import tempfile
+    import time
+    from pathlib import Path
+
+    t0 = time.time()
+    start, end = float(start), float(end)
+    duration = end - start
+    if duration < 3 or duration > 60:
+        raise ValueError("clip window must be 3-60s")
+    with tempfile.TemporaryDirectory() as td_s:
+        td = Path(td_s)
+        if source_bytes:
+            src = td / "source.mp4"
+            src.write_bytes(source_bytes)
+            _check_download(src, "uploaded file")
+            offset, rel_end = start, end
+            words = None
+            if subtitle_words:
+                words = [{"w": w.get("w", ""), "s": float(w.get("s", 0)) + offset,
+                          "e": float(w.get("e", 0)) + offset}
+                         for w in subtitle_words]
+        else:
+            source = _normalize_source(source)
+            if not source:
+                raise ValueError("source URL or uploaded file required")
+            src, offset, rel_end = _download_window(source, start, end, td)
+            words = None
+            if subtitle_words:
+                words = [{"w": w.get("w", ""), "s": float(w.get("s", 0)) + offset,
+                          "e": float(w.get("e", 0)) + offset}
+                         for w in subtitle_words]
+        if words is None:
+            words = _transcribe_words(src, transcript)
+            print(f"[cut-blur] transcribed {len(words)} words (cuda small)",
+                  flush=True)
+        words_rel = [{"w": w["w"], "s": round(w["s"] - offset, 2),
+                      "e": round(w["e"] - offset, 2)}
+                     for w in words if offset - 0.5 <= w["s"] < rel_end]
+        ass = td / "clip.ass"
+        _build_blur_ass(words_rel, duration, title, highlight, ass)
+        sw, sh = _probe_size(src)
+        probe = _probe_full(src)
+        fps = 30
+        for st in probe.get("streams", []):
+            if st.get("codec_type") == "video":
+                num, _, den = (st.get("avg_frame_rate") or "30/1").partition("/")
+                if den and float(den):
+                    fps = max(1, min(60, round(float(num) / float(den))))
+        fg_h = max(2, int(round(1080 * sh / max(sw, 1))) // 2 * 2)
+        fg_h = min(fg_h, 1920)
+        overlay_y = max(0, (1920 - fg_h) // 2)
+        # Measured-gain loudness (current CPU method): gain to -14 LUFS
+        # + lookahead limiter, verified on the output below.
+        src_ln = _loudnorm_measure(src, offset, rel_end)
+        try:
+            gain = round(-14.0 - float(src_ln.get("input_i", -14.0)), 2)
+        except (TypeError, ValueError):
+            gain = 0.0
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                             capture_output=True, text=True)
+        use_nvenc = "h264_nvenc" in enc.stdout
+        print(f"[cut-blur] encoder={'h264_nvenc (GPU)' if use_nvenc else 'libx264 (CPU fallback)'} "
+              f"src={sw}x{sh} fps={fps} gain={gain:+.2f}dB", flush=True)
+        sub = str(ass).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+        def encode(sigma, bright, limit, out):
+            vf = ("[0:v]split=2[bgin][fgin];"
+                  "[bgin]scale=1080:1920:force_original_aspect_ratio=increase"
+                  ":flags=lanczos,crop=1080:1920,"
+                  f"gblur=sigma={sigma:g},eq=brightness={bright}:saturation=0.9[bg];"
+                  f"[fgin]scale=1080:{fg_h}:flags=lanczos,"
+                  "unsharp=5:5:1.0:5:5:0.5[fg];"
+                  f"[bg][fg]overlay=0:{overlay_y},fps={fps},setsar=1,"
+                  f"subtitles='{sub}'[vo]")
+            v_args = (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "17",
+                       "-rc", "vbr", "-b:v", "0"]
+                      if use_nvenc else
+                      ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17"])
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error",
+                 "-ss", f"{offset:.2f}", "-t", f"{duration:.2f}",
+                 "-i", str(src), "-filter_complex", vf,
+                 "-map", "[vo]", "-map", "0:a?",
+                 "-af", f"volume={gain:.2f}dB,alimiter=limit={limit}:level=false",
+                 *v_args, "-pix_fmt", "yuv420p", "-c:a", "aac",
+                 "-b:a", "160k", "-ar", "48000",
+                 "-movflags", "+faststart", str(out)],
+                check=True, timeout=600)
+
+        out = td / "clip_blur.mp4"
+        sigma, bright, limit = 40, -0.25, 0.794
+        encode(sigma, bright, limit, out)
+        safety = _safety_check(out, 0, duration, words_rel)
+        if safety["verdict"] == "BLOCK":
+            # Blur-band false positives are known (C283): retry once
+            # with the strongest standard blur before returning BLOCK.
+            print("[cut-blur] safety BLOCK at sigma=40 — retrying "
+                  "sigma=120/brightness=-0.50", flush=True)
+            out2 = td / "clip_blur2.mp4"
+            encode(120, -0.50, limit, out2)
+            safety2 = _safety_check(out2, 0, duration, words_rel)
+            if safety2["verdict"] != "BLOCK":
+                out, safety, sigma, bright = out2, safety2, 120, -0.50
+        ln = _loudnorm_measure(out)
+        try:
+            loud_i, loud_tp = float(ln["input_i"]), float(ln["input_tp"])
+        except (KeyError, TypeError, ValueError):
+            loud_i, loud_tp = None, None
+        if loud_tp is not None and loud_tp > -1.3:
+            print(f"[cut-blur] TP {loud_tp} over -1.3 — re-encode "
+                  "limiter 0.70", flush=True)
+            out3 = td / "clip_blur3.mp4"
+            encode(sigma, bright, 0.70, out3)
+            out = out3
+            ln = _loudnorm_measure(out)
+            try:
+                loud_i, loud_tp = float(ln["input_i"]), float(ln["input_tp"])
+            except (KeyError, TypeError, ValueError):
+                pass
+            safety = _safety_check(out, 0, duration, words_rel)
+        probe = _probe_full(out)
+        vstream = next((s for s in probe.get("streams", [])
+                        if s.get("codec_type") == "video"), {})
+        copyright_v = _copyright_check(out, duration, len(words_rel))
+        qc = {
+            "duration_s": round(duration, 2),
+            "width": vstream.get("width"), "height": vstream.get("height"),
+            "fps": fps, "pix_fmt": vstream.get("pix_fmt"),
+            "faststart": _faststart_ok(out),
+            "loudness_lufs": loud_i, "true_peak_dbtp": loud_tp,
+            "safety": safety, "copyright": copyright_v,
+            "blur": {"sigma": sigma, "brightness": bright},
+            "encoder": "h264_nvenc" if use_nvenc else "libx264",
+            "words": len(words_rel),
+            "render_s": round(time.time() - t0, 1),
+            "bytes": out.stat().st_size,
+        }
+        print(f"[cut-blur] done {qc}", flush=True)
+        return out.read_bytes(), qc
+
+
+@app.function(image=image, gpu="T4", timeout=1200, scaledown_window=60,
+              max_containers=3)
+def cut_blur_clip(source="", start=0.0, end=0.0, title="", highlight=None,
+                  subtitle_words=None, transcript=""):
+    """Plain-function blur-band cut (modal run / Python callers)."""
+    return _cut_blur_impl(source=source, start=start, end=end, title=title,
+                          highlight=highlight, subtitle_words=subtitle_words,
+                          transcript=transcript)
+
+
+@app.function(image=image, gpu="T4", timeout=1200, scaledown_window=60,
+              max_containers=3)
+@modal.fastapi_endpoint(method="POST")
+async def cut_blur(request: Request):
+    """POST /cut-blur — urgent IRL Short. JSON body or multipart form:
+    source (URL) or file (uploaded window), start, end, title,
+    highlight (list or comma string), subtitle_words (clip-relative
+    [{w,s,e}]), transcript (hint). Returns mp4 bytes + QC headers.
+    Auth: X-Clipper-Auth when MODAL_SHARED_SECRET is set."""
+    import asyncio
+    import json as _json
+
+    from fastapi import Response
+
+    secret = os.environ.get("MODAL_SHARED_SECRET", "")
+    if secret and request.headers.get("X-Clipper-Auth") != secret:
+        return Response(content=b"unauthorized", status_code=401)
+    ctype = request.headers.get("content-type", "")
+    source_bytes = None
+    if "multipart/form-data" in ctype:
+        form = await request.form()
+        item = {k: form.get(k) for k in
+                ("source", "start", "end", "title", "highlight",
+                 "subtitle_words", "transcript")}
+        upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            source_bytes = await upload.read()
+        for key in ("highlight", "subtitle_words"):
+            if isinstance(item.get(key), str) and item[key].strip():
+                try:
+                    item[key] = _json.loads(item[key])
+                except Exception:
+                    item[key] = [x.strip() for x in item[key].split(",")
+                                 if x.strip()]
+    else:
+        item = await request.json()
+    highlight = item.get("highlight")
+    if isinstance(highlight, str):
+        highlight = [x.strip() for x in highlight.split(",") if x.strip()]
+    try:
+        data, qc = await asyncio.to_thread(
+            _cut_blur_impl,
+            source=item.get("source") or item.get("source_url") or "",
+            source_bytes=source_bytes,
+            start=float(item.get("start", 0)), end=float(item.get("end", 0)),
+            title=item.get("title") or item.get("hook") or "",
+            highlight=highlight,
+            subtitle_words=item.get("subtitle_words") or item.get("subtitles"),
+            transcript=item.get("transcript") or "")
+    except ValueError as e:
+        return Response(content=str(e).encode(), status_code=400)
+    return Response(
+        content=data, media_type="video/mp4",
+        headers={
+            "X-Safety-Verdict": qc["safety"]["verdict"],
+            "X-Copyright-Verdict": qc["copyright"]["verdict"],
+            "X-Duration-S": str(qc["duration_s"]),
+            "X-Loudness-LUFS": str(qc["loudness_lufs"]),
+            "X-True-Peak-DBTP": str(qc["true_peak_dbtp"]),
+            "X-Render-S": str(qc["render_s"]),
+            "X-Encoder": qc["encoder"],
+            "Content-Disposition": 'attachment; filename="clip_blur.mp4"',
+        })
+
+@app.function(image=image, gpu="T4", timeout=1200, scaledown_window=60, max_containers=3)
 def cut_clip(source, start, end, hook="", title="", track=None,
              caption_style=None):
     """Cut one clip on GPU. Returns (mp4_bytes, safety_verdict_dict).
@@ -545,7 +1008,7 @@ def cut_clip(source, start, end, hook="", title="", track=None,
         return out.read_bytes(), safety
 
 
-@app.function(image=image, gpu="T4", timeout=1200, scaledown_window=300, max_containers=1)
+@app.function(image=image, timeout=1200, scaledown_window=60, max_containers=3)
 @modal.fastapi_endpoint(method="POST")
 def cut(item: dict, request: Request):
     """POST /cut — JSON {source, start, end, hook, title}.
@@ -589,7 +1052,8 @@ def cut(item: dict, request: Request):
 @app.function(image=image)
 @modal.fastapi_endpoint(method="GET")
 def health():
-    return {"status": "ok", "app": APP_NAME}
+    return {"status": "ok", "app": APP_NAME, "blur_cutter": True,
+            "scaledown_window_s": 60}
 
 
 if __name__ == "__main__":
