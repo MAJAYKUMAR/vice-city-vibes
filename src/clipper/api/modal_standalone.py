@@ -609,7 +609,14 @@ def _normalize_source(source):
 
 def _download_window(source, start, end, td):
     """Download only the needed window. Returns (path, offset, rel_end)
-    with times relative to the downloaded file."""
+    with times relative to the downloaded file.
+
+    Fail fast (2026-12-11 smoke test): URL mode returned a bare 500
+    after ~94s. YouTube frequently blocks datacenter IPs (Modal) /
+    SABR-only formats, and the old fallback then tried downloading the
+    FULL multi-hour VOD. No full-download fallback anymore: if the
+    section download fails, raise immediately with yt-dlp's error and
+    point the caller at the file-upload route, which is reliable."""
     import subprocess
     src = td / "source.mp4"
     section_start = max(0.0, start - 5)
@@ -617,32 +624,80 @@ def _download_window(source, start, end, td):
     fmt = ("bestvideo[height=1080][fps=60]+bestaudio/"
            "bestvideo[height=1080]+bestaudio/"
            "bestvideo[height<=720]+bestaudio/best")
-    base = ["yt-dlp", "--retries", "5", "--fragment-retries", "5",
-            "--socket-timeout", "30", "-f", fmt]
     r = subprocess.run(
-        base + ["--download-sections", f"*{section_start:.1f}-{end + 1:.1f}",
-                "-o", str(src), source],
-        capture_output=True, text=True, timeout=600)
+        ["yt-dlp", "--no-playlist", "--retries", "2",
+         "--fragment-retries", "2", "--socket-timeout", "20",
+         "-f", fmt,
+         "--download-sections", f"*{section_start:.1f}-{end + 1:.1f}",
+         "-o", str(src), source],
+        capture_output=True, text=True, timeout=300)
     if r.returncode != 0 or not src.exists():
-        r = subprocess.run(base + ["-o", str(src), source],
-                           capture_output=True, text=True, timeout=900)
-        if r.returncode != 0 or not src.exists():
-            raise RuntimeError(f"download failed: {(r.stderr or '')[-500:]}")
-        offset, rel_end = start, end
+        tail = (r.stderr or r.stdout or "").strip()[-600:]
+        raise RuntimeError(
+            f"URL download failed for {source} (YouTube often blocks "
+            f"datacenter IPs / SABR formats). Use the file-upload route "
+            f"instead: download the window locally and POST it as "
+            f"multipart `file` (gpu_cut.py --file). yt-dlp said: {tail}")
     _check_download(src, source)
     return src, offset, rel_end
 
 
 def _transcribe_words(src, transcript_hint=""):
+    """Derive subtitle words with CUDA faster-whisper.
+
+    Hardened 2026-12-11 (smoke test: bottom band had NO subtitles).
+    Three failure modes guarded against:
+    1. PyAV decoding the mp4 directly can yield no audio frames with
+       the pinned faster-whisper/PyAV combo — extract a 16kHz mono
+       WAV with ffmpeg first and transcribe that.
+    2. vad_filter can strip all speech on noisy IRL audio (crowd,
+       echo, burned-in karaoke masters) — retry without VAD when the
+       first pass returns zero words.
+    3. Word timestamps can come back empty while segment text exists
+       — fall back to distributing segment words across segment time.
+    """
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
     from faster_whisper import WhisperModel
     model = WhisperModel("small", device="cuda", compute_type="float16")
-    kwargs = {"word_timestamps": True, "vad_filter": True}
-    if transcript_hint:
-        kwargs["initial_prompt"] = transcript_hint[:500]
-    segs, _ = model.transcribe(str(src), **kwargs)
-    return [{"w": w.word.strip(), "s": round(w.start, 2),
-             "e": round(w.end, 2)}
-            for s in segs for w in (s.words or []) if w.word.strip()]
+    with tempfile.TemporaryDirectory() as td:
+        wav = Path(td) / "audio.wav"
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+             "-vn", "-ac", "1", "-ar", "16000", str(wav)],
+            check=True, timeout=300)
+        for vad in (True, False):
+            kwargs = {"word_timestamps": True, "vad_filter": vad,
+                      "language": "en",
+                      "condition_on_previous_text": False}
+            if transcript_hint:
+                kwargs["initial_prompt"] = transcript_hint[:500]
+            segs, _info = model.transcribe(str(wav), **kwargs)
+            words, seg_texts = [], []
+            for s in segs:
+                if s.words:
+                    words += [{"w": w.word.strip(),
+                               "s": round(w.start, 2),
+                               "e": round(w.end, 2)}
+                              for w in s.words if w.word.strip()]
+                elif (s.text or "").strip():
+                    seg_texts.append(s)
+            if not words and seg_texts:
+                for s in seg_texts:
+                    toks = s.text.strip().split()
+                    span = max(0.1, s.end - s.start)
+                    for i, tok in enumerate(toks):
+                        words.append({
+                            "w": tok,
+                            "s": round(s.start + span * i / len(toks), 2),
+                            "e": round(s.start + span * (i + 1) / len(toks), 2)})
+            print(f"[cut-blur] transcribe vad={vad}: {len(words)} words",
+                  flush=True)
+            if words:
+                return words
+    return []
 
 
 def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
@@ -854,6 +909,14 @@ async def cut_blur(request: Request):
             transcript=item.get("transcript") or "")
     except ValueError as e:
         return Response(content=str(e).encode(), status_code=400)
+    except RuntimeError as e:
+        # Download/encode failures: clear body, not a bare 500
+        # (2026-12-11 URL-mode smoke test).
+        return Response(content=str(e).encode(), status_code=502)
+    except Exception as e:
+        return Response(
+            content=f"cut-blur failed: {type(e).__name__}: {e}"[:1000].encode(),
+            status_code=500)
     return Response(
         content=data, media_type="video/mp4",
         headers={
@@ -864,6 +927,7 @@ async def cut_blur(request: Request):
             "X-True-Peak-DBTP": str(qc["true_peak_dbtp"]),
             "X-Render-S": str(qc["render_s"]),
             "X-Encoder": qc["encoder"],
+            "X-Subtitle-Words": str(qc["words"]),
             "Content-Disposition": 'attachment; filename="clip_blur.mp4"',
         })
 

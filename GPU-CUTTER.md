@@ -8,8 +8,23 @@ warm or idle. Health endpoint is CPU-only.
 
 ## Invoke (one command per clip)
 
+**File-upload mode is the reliable route.** URL mode (`--source`)
+depends on yt-dlp from Modal's datacenter IPs, which YouTube often
+blocks (bot wall / SABR-only formats); it fails fast with a clear
+502 error naming the problem instead of hanging. Download the window
+locally first, then upload it:
+
 ```bash
 cd ~/workspace/gta-test/clipper-engine
+python3 scripts/gpu_cut.py --file window.mp4 --start 0 --end 25 \
+  --title "This Robot HUMBLED Speed in Guangzhou" \
+  --highlight HUMBLED,Guangzhou \
+  --subtitles-json @words.json --out /tmp/clip.mp4
+```
+
+URL mode (try it; fall back to `--file` on a 502):
+
+```bash
 python3 scripts/gpu_cut.py \
   --source https://www.youtube.com/watch?v=MAkZ9PbEpWI \
   --start 1234 --end 1259 \
@@ -18,20 +33,18 @@ python3 scripts/gpu_cut.py \
   --out /tmp/clip.mp4
 ```
 
-Uploaded window file instead of a URL:
-
-```bash
-python3 scripts/gpu_cut.py --file window.mp4 --start 0 --end 25 \
-  --title "..." --subtitles-json @words.json --out /tmp/clip.mp4
-```
-
 - `--subtitles-json`: clip-relative words `[{"w":"chat","s":0.0,"e":0.4}]`.
-  Omit it and CUDA faster-whisper (small) derives subtitles;
-  `--transcript "..."` is an optional hint for that pass.
+  Omit it and CUDA faster-whisper (small) derives subtitles from a
+  16kHz WAV extract (VAD pass, then no-VAD retry if it returns zero
+  words); `--transcript "..."` is an optional hint for that pass.
+  The `X-Subtitle-Words` QC header reports how many words rendered —
+  0 means the bottom band is empty, hold and investigate.
 - Output: finished 1080x1920 blur-band Short — 16:9 picture centred
   unreframed, persistent title in the top band (highlight words
   coloured), subtitles in the bottom band, "Vice City Vibes"
-  watermark bottom-right, CRF 17 (NVENC cq17), source fps up to 60,
+  watermark bottom-right, best quality (NVENC cq17, no bitrate cap —
+  Ajay 2026-12-11; expect large files, ~96MB per 25s at 60fps),
+  source fps up to 60,
   Lanczos + unsharp, measured-gain loudness to -14 LUFS with limiter
   (true peak target ≤ -1.3 dBTP), faststart.
 - The command prints QC from response headers: safety verdict,

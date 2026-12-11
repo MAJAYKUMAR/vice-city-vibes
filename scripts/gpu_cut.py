@@ -86,7 +86,7 @@ def main():
             qc = {k: r.headers.get(k) for k in
                   ("X-Safety-Verdict", "X-Copyright-Verdict", "X-Duration-S",
                    "X-Loudness-LUFS", "X-True-Peak-DBTP", "X-Render-S",
-                   "X-Encoder")}
+                   "X-Encoder", "X-Subtitle-Words")}
             payload = r.read()
     except urllib.error.HTTPError as e:
         print(f"GPU cut HTTP {e.code}: "
