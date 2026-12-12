@@ -41,6 +41,11 @@ def main():
     ap.add_argument("--subtitles-json", default="",
                     help='clip-relative words JSON, or @path')
     ap.add_argument("--transcript", default="")
+    ap.add_argument("--crop-aspect", type=float, default=1.0,
+                    help="picture w/h: 1.0 square (default, Ajay "
+                         "2026-12-11), 1.25 wide, 0 = full 16:9")
+    ap.add_argument("--crop-cx", type=float, default=0.5,
+                    help="crop centre x as 0-1 fraction of source width")
     ap.add_argument("--out", required=True)
     ap.add_argument("--timeout", type=int, default=1200)
     a = ap.parse_args()
@@ -55,7 +60,8 @@ def main():
               "title": a.title,
               "highlight": [x.strip() for x in a.highlight.split(",")
                             if x.strip()],
-              "subtitle_words": subs, "transcript": a.transcript}
+              "subtitle_words": subs, "transcript": a.transcript,
+              "crop_aspect": a.crop_aspect, "crop_cx": a.crop_cx}
     url = os.environ.get("MODAL_CUT_BLUR_URL", DEFAULT_URL)
     headers = {}
     secret = os.environ.get("MODAL_SHARED_SECRET", "")

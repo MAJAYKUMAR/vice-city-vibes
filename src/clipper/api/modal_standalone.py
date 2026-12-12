@@ -482,10 +482,12 @@ def _group_subtitles(words, duration):
              " ".join(x["w"] for x in p)) for p in phrases]
 
 
-def _build_blur_ass(words_rel, duration, title, highlight, path):
-    """ASS for the blur-band layout: persistent title in the top band
-    (y 0-656), subtitles in the bottom band (y 1264-1920), watermark
-    bottom-right. Picture band itself carries no text."""
+def _build_blur_ass(words_rel, duration, title, highlight, path,
+                    pic_top=656, pic_bottom=1264):
+    """ASS for the blur-band layout: persistent title in the top band,
+    subtitles straddling the picture's bottom edge (rival style,
+    Ajay 2026-12-11), watermark bottom-right. pic_top/pic_bottom are
+    the picture band edges in the 1080x1920 frame."""
     import textwrap
     lines = ["[Script Info]", "ScriptType: v4.00+", "PlayResX: 1080",
              "PlayResY: 1920", "WrapStyle: 2", "", "[V4+ Styles]",
@@ -494,9 +496,11 @@ def _build_blur_ass(words_rel, duration, title, highlight, path):
              "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
              "Alignment, MarginL, MarginR, MarginV, Encoding",
              "Style: Title,DejaVu Sans,78,&H00FFFFFF,&H000000FF,&H00000000,"
-             "&H00000000,1,0,0,0,100,100,0,0,1,4,1,8,48,48,190,1",
-             "Style: Sub,DejaVu Sans,60,&H00FFFFFF,&H000000FF,&H00000000,"
-             "&H00000000,1,0,0,0,100,100,0,0,1,4,1,2,56,56,250,1",
+             f"&H00000000,1,0,0,0,100,100,0,0,1,4,1,8,48,48,"
+             f"{max(70, pic_top - 330)},1",
+             "Style: Sub,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,"
+             f"&H00000000,1,0,0,0,100,100,0,0,1,5,1,2,56,56,"
+             f"{max(200, 1920 - pic_bottom - 20)},1",
              "Style: Mark,DejaVu Sans,36,&H66FFFFFF,&H000000FF,&H66000000,"
              "&H00000000,0,0,0,0,100,100,0,0,1,2,1,3,36,36,36,1",
              "", "[Events]",
@@ -702,7 +706,7 @@ def _transcribe_words(src, transcript_hint=""):
 
 def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
                    title="", highlight=None, subtitle_words=None,
-                   transcript=""):
+                   transcript="", crop_aspect=0.0, crop_cx=0.5):
     """Urgent blur-band cut. subtitle_words timings are CLIP-relative
     ({w,s,e}); without them, CUDA whisper derives them (transcript is
     an optional hint). Returns (mp4_bytes, qc_dict)."""
@@ -745,8 +749,6 @@ def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
         words_rel = [{"w": w["w"], "s": round(w["s"] - offset, 2),
                       "e": round(w["e"] - offset, 2)}
                      for w in words if offset - 0.5 <= w["s"] < rel_end]
-        ass = td / "clip.ass"
-        _build_blur_ass(words_rel, duration, title, highlight, ass)
         sw, sh = _probe_size(src)
         probe = _probe_full(src)
         fps = 30
@@ -755,9 +757,27 @@ def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
                 num, _, den = (st.get("avg_frame_rate") or "30/1").partition("/")
                 if den and float(den):
                     fps = max(1, min(60, round(float(num) / float(den))))
-        fg_h = max(2, int(round(1080 * sh / max(sw, 1))) // 2 * 2)
+        # Bigger-picture crop (Ajay 2026-12-11): crop_aspect = picture
+        # w/h (1.0 square, 1.25 wide, 0 = full 16:9 frame, old style).
+        # Crop window placed at crop_cx (0-1) so subjects stay in frame.
+        crop_aspect = float(crop_aspect or 0)
+        crop_cx = min(1.0, max(0.0, float(crop_cx if crop_cx is not None
+                                           else 0.5)))
+        if crop_aspect > 0:
+            cw = min(sw, int(round(sh * crop_aspect)) // 2 * 2)
+            ch = sh // 2 * 2
+            cx_px = int(round(crop_cx * sw - cw / 2))
+            cx_px = max(0, min(sw - cw, cx_px)) // 2 * 2
+            fg_crop = f"crop={cw}:{ch}:{cx_px}:0,"
+            fg_h = max(2, int(round(1080 * ch / max(cw, 1))) // 2 * 2)
+        else:
+            fg_crop = ""
+            fg_h = max(2, int(round(1080 * sh / max(sw, 1))) // 2 * 2)
         fg_h = min(fg_h, 1920)
         overlay_y = max(0, (1920 - fg_h) // 2)
+        ass = td / "clip.ass"
+        _build_blur_ass(words_rel, duration, title, highlight, ass,
+                        pic_top=overlay_y, pic_bottom=overlay_y + fg_h)
         # Measured-gain loudness (current CPU method): gain to -14 LUFS
         # + lookahead limiter, verified on the output below.
         src_ln = _loudnorm_measure(src, offset, rel_end)
@@ -777,7 +797,7 @@ def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
                   "[bgin]scale=1080:1920:force_original_aspect_ratio=increase"
                   ":flags=lanczos,crop=1080:1920,"
                   f"gblur=sigma={sigma:g},eq=brightness={bright}:saturation=0.9[bg];"
-                  f"[fgin]scale=1080:{fg_h}:flags=lanczos,"
+                  f"[fgin]{fg_crop}scale=1080:{fg_h}:flags=lanczos,"
                   "unsharp=5:5:1.0:5:5:0.5[fg];"
                   f"[bg][fg]overlay=0:{overlay_y},fps={fps},setsar=1,"
                   f"subtitles='{sub}'[vo]")
@@ -839,6 +859,8 @@ def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
             "loudness_lufs": loud_i, "true_peak_dbtp": loud_tp,
             "safety": safety, "copyright": copyright_v,
             "blur": {"sigma": sigma, "brightness": bright},
+            "crop": {"aspect": crop_aspect, "cx": crop_cx,
+                     "fg_h": fg_h, "overlay_y": overlay_y},
             "encoder": "h264_nvenc" if use_nvenc else "libx264",
             "words": len(words_rel),
             "render_s": round(time.time() - t0, 1),
@@ -851,11 +873,13 @@ def _cut_blur_impl(source="", source_bytes=None, start=0.0, end=0.0,
 @app.function(image=image, gpu="T4", timeout=1200, scaledown_window=60,
               max_containers=3)
 def cut_blur_clip(source="", start=0.0, end=0.0, title="", highlight=None,
-                  subtitle_words=None, transcript=""):
+                  subtitle_words=None, transcript="", crop_aspect=0.0,
+                  crop_cx=0.5):
     """Plain-function blur-band cut (modal run / Python callers)."""
     return _cut_blur_impl(source=source, start=start, end=end, title=title,
                           highlight=highlight, subtitle_words=subtitle_words,
-                          transcript=transcript)
+                          transcript=transcript, crop_aspect=crop_aspect,
+                          crop_cx=crop_cx)
 
 
 @app.function(image=image, gpu="T4", timeout=1200, scaledown_window=60,
@@ -881,7 +905,8 @@ async def cut_blur(request: Request):
         form = await request.form()
         item = {k: form.get(k) for k in
                 ("source", "start", "end", "title", "highlight",
-                 "subtitle_words", "transcript")}
+                 "subtitle_words", "transcript", "crop_aspect",
+                 "crop_cx")}
         upload = form.get("file")
         if upload is not None and hasattr(upload, "read"):
             source_bytes = await upload.read()
@@ -906,7 +931,10 @@ async def cut_blur(request: Request):
             title=item.get("title") or item.get("hook") or "",
             highlight=highlight,
             subtitle_words=item.get("subtitle_words") or item.get("subtitles"),
-            transcript=item.get("transcript") or "")
+            transcript=item.get("transcript") or "",
+            crop_aspect=float(item.get("crop_aspect") or 0),
+            crop_cx=float(item.get("crop_cx")
+                          if item.get("crop_cx") not in (None, "") else 0.5))
     except ValueError as e:
         return Response(content=str(e).encode(), status_code=400)
     except RuntimeError as e:
