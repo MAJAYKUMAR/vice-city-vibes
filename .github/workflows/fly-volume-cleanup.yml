@@ -1,0 +1,20 @@
+name: Fly volume cleanup
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/fly-volume-cleanup.yml']
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    env:
+      FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Destroy unattached volumes
+        run: |
+          flyctl volumes list --app vice-city-vibes-clipper || true
+          for id in vol_4ql28069y3znpddr vol_vxmeo65d620yzex4 vol_re16xzlpyjj80134 vol_v3g3owe9d0z9wdl4 vol_4y81md3n737y82jr vol_vgnwzdl2edqne114 vol_r7y8x9gg29pp899r vol_458d2g30zy2gq5j4 vol_4ql28306ejpx0o6r vol_v8eg52l1ynnppxyv vol_vde17xnq1z80w714 vol_v8eg5dmmqg3gnq1v vol_4y81mx75xgg2gz9r vol_rkgp9kqlwgelmzo4 vol_vp20d6kk8xod8ly4 vol_v8e93gyp011nzq5v vol_rnzd701wlqol1w1r vol_vp28pkk65pnwpde4 vol_4ojxndxd1djm9por vol_rkg2exexdo510d24 vol_vlyl2lewd2l38884; do
+            echo "Destroying $id"
+            flyctl volumes destroy "$id" --app vice-city-vibes-clipper --yes || echo "FAILED $id"
+          done
+          flyctl volumes list --app vice-city-vibes-clipper || true
