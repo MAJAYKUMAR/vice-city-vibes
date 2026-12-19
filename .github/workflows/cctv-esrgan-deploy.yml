@@ -1,0 +1,24 @@
+name: CCTV ESRGAN deploy
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "cctv_esrgan_app.py"
+      - ".github/workflows/cctv-esrgan-deploy.yml"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Modal CLI
+        run: pip install modal "fastapi[standard]>=0.110" "pydantic>=2.0"
+      - name: Deploy cctv-esrgan (separate app, does not touch vice-city-vibes-cutter)
+        run: modal deploy cctv_esrgan_app.py
