@@ -110,6 +110,17 @@ def health():
 @modal.fastapi_endpoint(method="POST")
 async def upscale(request: Request):
     from fastapi import Request, Response
+    try:
+        return await _upscale_impl(request)
+    except Exception:
+        import traceback
+        tb = traceback.format_exc()
+        print(tb, flush=True)
+        return Response(content=tb, media_type="text/plain", status_code=500)
+
+
+async def _upscale_impl(request):
+    from fastapi import Response
     zip_bytes = await request.body()
     import time
     import numpy as np
