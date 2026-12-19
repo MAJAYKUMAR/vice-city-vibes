@@ -94,8 +94,7 @@ class RRDBNet(nn.Module):
         body_feat = self.conv_body(self.body(feat))
         feat = feat + body_feat
         feat = self.lrelu(self.conv_up1(F.interpolate(feat, scale_factor=2, mode="nearest")))
-        if self.scale == 4:
-            feat = self.lrelu(self.conv_up2(F.interpolate(feat, scale_factor=2, mode="nearest")))
+        feat = self.lrelu(self.conv_up2(F.interpolate(feat, scale_factor=2, mode="nearest")))
         out = self.conv_last(self.lrelu(self.conv_hr(feat)))
         return out
 
@@ -128,7 +127,7 @@ async def _upscale_impl(request):
 
     t0 = time.time()
     print("GPU:", torch.cuda.get_device_name(0), flush=True)
-    model = RRDBNet(scale=2)
+    model = RRDBNet(num_in_ch=12, scale=2)
     sd = torch.load("/weights/RealESRGAN_x2plus.pth", map_location="cpu")
     if "params_ema" in sd:
         sd = sd["params_ema"]
@@ -154,7 +153,7 @@ async def _upscale_impl(request):
                 img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
                 imgs.append(img)
             t = torch.from_numpy(np.stack(imgs)).permute(0, 3, 1, 2).float().cuda().half() / 255.0
-            out = model(t).clamp(0, 1)
+            out = model(torch.nn.functional.pixel_unshuffle(t, 2)).clamp(0, 1)
             out = (out.float().permute(0, 2, 3, 1).cpu().numpy() * 255.0).round().astype(np.uint8)
             for n, o in zip(batch_names, out):
                 bgr = cv2.cvtColor(o, cv2.COLOR_RGB2BGR)
