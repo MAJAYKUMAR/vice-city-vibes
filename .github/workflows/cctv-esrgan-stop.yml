@@ -1,0 +1,22 @@
+name: CCTV ESRGAN stop
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/cctv-esrgan-stop.yml"
+
+jobs:
+  stop:
+    runs-on: ubuntu-latest
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Modal CLI
+        run: pip install modal
+      - name: Stop cctv-esrgan (does not touch vice-city-vibes-cutter)
+        run: modal app stop cctv-esrgan --yes
